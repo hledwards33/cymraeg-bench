@@ -1,14 +1,28 @@
 from __future__ import annotations
 
+import http.client
 import json
 import random
+import ssl
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
 from .config import ModelConfig
+
+_SSL_CONTEXT = ssl.create_default_context()
+_THREAD_CONNECTIONS = threading.local()
+_STALE_SOCKET_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    BrokenPipeError,
+    ConnectionResetError,
+)
 
 
 @dataclass
@@ -29,6 +43,88 @@ class ProviderError(RuntimeError):
         self.status = status
 
 
+def _connection_pool() -> dict[tuple[str, str, int, int], http.client.HTTPConnection]:
+    pool = getattr(_THREAD_CONNECTIONS, "pool", None)
+    if pool is None:
+        pool = {}
+        _THREAD_CONNECTIONS.pool = pool
+    return pool
+
+
+def _drop_connection(key: tuple[str, str, int, int]) -> None:
+    conn = _connection_pool().pop(key, None)
+    if conn is not None:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def close_connections() -> None:
+    pool = getattr(_THREAD_CONNECTIONS, "pool", None)
+    if not pool:
+        return
+    for conn in list(pool.values()):
+        try:
+            conn.close()
+        except OSError:
+            pass
+    pool.clear()
+
+
+def _send_pooled(
+    url: str,
+    headers: dict[str, str],
+    body: bytes,
+    timeout: int,
+) -> tuple[int, Any, bytes]:
+    parsed = urllib.parse.urlsplit(url)
+    scheme, host = parsed.scheme.lower(), parsed.hostname or ""
+    if (
+        scheme not in {"http", "https"}
+        or not host
+        or (scheme in urllib.request.getproxies() and not urllib.request.proxy_bypass(host))
+    ):
+        request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return getattr(response, "status", 200), getattr(response, "headers", {}), response.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.headers, exc.read()
+
+    port = parsed.port or (443 if scheme == "https" else 80)
+    target = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+    key = (scheme, host, port, timeout)
+    pool = _connection_pool()
+
+    for _ in range(2):
+        conn = pool.get(key)
+        reused = conn is not None
+        if conn is None:
+            conn = (
+                http.client.HTTPSConnection(host, port, timeout=timeout, context=_SSL_CONTEXT)
+                if scheme == "https"
+                else http.client.HTTPConnection(host, port, timeout=timeout)
+            )
+            pool[key] = conn
+        try:
+            conn.request("POST", target, body=body, headers=headers)
+            response = conn.getresponse()
+            raw_body = response.read()
+        except _STALE_SOCKET_ERRORS:
+            _drop_connection(key)
+            if reused:
+                continue
+            raise
+        except Exception:
+            _drop_connection(key)
+            raise
+        if response.will_close:
+            _drop_connection(key)
+        return response.status, response.headers, raw_body
+    raise AssertionError("unreachable")
+
+
 def _post_json(
     url: str,
     headers: dict[str, str],
@@ -42,25 +138,27 @@ def _post_json(
     headers = dict(headers)
     if not any(name.lower() == "user-agent" for name in headers):
         headers["User-Agent"] = "cymraeg-bench (+https://github.com/BangorAI/cymraeg-bench)"
+    if not any(name.lower() == "connection" for name in headers):
+        headers["Connection"] = "keep-alive"
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     retryable = {408, 409, 429, 500, 502, 503, 504}
     for attempt in range(attempts):
-        request = urllib.request.Request(url, data=body, headers=headers, method="POST")
         started = time.monotonic()
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                parsed = json.loads(response.read().decode("utf-8"))
-                return parsed, round((time.monotonic() - started) * 1000)
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:1000]
-            if exc.code not in retryable or attempt == attempts - 1:
-                raise ProviderError(f"HTTP {exc.code}: {detail}", exc.code) from exc
-            retry_after = exc.headers.get("Retry-After")
-            delay = float(retry_after) if retry_after and retry_after.isdigit() else 2**attempt
-        except (urllib.error.URLError, TimeoutError) as exc:
+            status, resp_headers, raw_body = _send_pooled(url, headers, body, timeout)
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError) as exc:
             if attempt == attempts - 1:
                 raise ProviderError(f"Gwall rhwydwaith: {exc}") from exc
             delay = 2**attempt
+        else:
+            if 200 <= status < 300:
+                parsed = json.loads(raw_body.decode("utf-8"))
+                return parsed, round((time.monotonic() - started) * 1000)
+            detail = raw_body.decode("utf-8", errors="replace")[:1000]
+            if status not in retryable or attempt == attempts - 1:
+                raise ProviderError(f"HTTP {status}: {detail}", status)
+            retry_after = resp_headers.get("Retry-After") if hasattr(resp_headers, "get") else None
+            delay = float(retry_after) if retry_after and retry_after.isdigit() else 2**attempt
         time.sleep(min(60.0, delay + random.random() * 0.25))
     raise AssertionError("unreachable")
 

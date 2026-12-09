@@ -1,6 +1,7 @@
-import io
+import http.server
 import json
 import os
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -17,13 +18,16 @@ def model(provider: str, **kwargs) -> ModelConfig:
 
 
 class ProviderTests(unittest.TestCase):
+    def tearDown(self):
+        providers.close_connections()
+
     def test_post_json_sends_user_agent_on_every_attempt(self):
         headers = {"Authorization": "Bearer test", "Content-Type": "application/json"}
         payload = {"message": "Cymraeg: ŵ"}
         with (
-            patch.object(providers.urllib.request, "urlopen", side_effect=[
-                TimeoutError("retry"), io.BytesIO(b'{"ok": true}')
-            ]) as urlopen,
+            patch.object(providers, "_send_pooled", side_effect=[
+                TimeoutError("retry"), (200, {}, b'{"ok": true}')
+            ]) as send,
             patch.object(providers.time, "sleep"),
         ):
             response, _ = providers._post_json(
@@ -31,16 +35,19 @@ class ProviderTests(unittest.TestCase):
                 attempts=2, timeout=7,
             )
         self.assertEqual(response, {"ok": True})
-        self.assertEqual(urlopen.call_count, 2)
-        for call in urlopen.call_args_list:
-            request = call.args[0]
-            self.assertEqual(request.get_header("User-agent"),
-                             "cymraeg-bench (+https://github.com/BangorAI/cymraeg-bench)")
-            self.assertEqual(request.get_header("Authorization"), "Bearer test")
-            self.assertEqual(request.get_header("Content-type"), "application/json")
-            self.assertEqual(request.get_method(), "POST")
-            self.assertEqual(json.loads(request.data), payload)
-            self.assertEqual(call.kwargs["timeout"], 7)
+        self.assertEqual(send.call_count, 2)
+        for call in send.call_args_list:
+            url, sent_headers, body, timeout = call.args
+            self.assertEqual(url, "https://example.test/v1/chat/completions")
+            self.assertEqual(
+                sent_headers["User-Agent"],
+                "cymraeg-bench (+https://github.com/BangorAI/cymraeg-bench)",
+            )
+            self.assertEqual(sent_headers["Authorization"], "Bearer test")
+            self.assertEqual(sent_headers["Content-Type"], "application/json")
+            self.assertEqual(sent_headers["Connection"], "keep-alive")
+            self.assertEqual(json.loads(body), payload)
+            self.assertEqual(timeout, 7)
         self.assertEqual(headers, {
             "Authorization": "Bearer test", "Content-Type": "application/json"
         })
@@ -49,12 +56,93 @@ class ProviderTests(unittest.TestCase):
         for name in ("User-Agent", "user-agent", "USER-AGENT"):
             with self.subTest(name=name):
                 headers = {name: "custom-client/1.0"}
-                with patch.object(providers.urllib.request, "urlopen",
-                                  return_value=io.BytesIO(b'{}')) as urlopen:
+                with patch.object(providers, "_send_pooled",
+                                  return_value=(200, {}, b"{}")) as send:
                     providers._post_json("https://example.test", headers, {})
-                request = urlopen.call_args.args[0]
-                self.assertEqual(request.get_header("User-agent"), "custom-client/1.0")
+                sent_headers = send.call_args.args[1]
+                self.assertEqual(sent_headers[name], "custom-client/1.0")
+                self.assertEqual(
+                    sum(k.lower() == "user-agent" for k in sent_headers), 1
+                )
                 self.assertEqual(headers, {name: "custom-client/1.0"})
+
+    def test_post_json_reuses_keep_alive_connection(self):
+        client_addrs: list[tuple[str, int]] = []
+
+        class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                client_addrs.append(self.client_address)
+                body = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), KeepAliveHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
+            with patch.object(providers.urllib.request, "getproxies", return_value={}):
+                for i in range(3):
+                    resp, _ = providers._post_json(
+                        url, {"Content-Type": "application/json"}, {"i": i}
+                    )
+                    self.assertEqual(resp, {"ok": True})
+        finally:
+            providers.close_connections()
+            server.shutdown()
+            server.server_close()
+
+        self.assertEqual(len(client_addrs), 3)
+        self.assertEqual(len(set(client_addrs)), 1)
+
+    def test_post_json_recovers_from_stale_keep_alive_connection(self):
+        calls = 0
+
+        class DropAfterFirstHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                nonlocal calls
+                calls += 1
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                body = json.dumps({"call": calls}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                if calls == 1:
+                    self.close_connection = True
+
+            def log_message(self, format, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), DropAfterFirstHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
+            with patch.object(providers.urllib.request, "getproxies", return_value={}):
+                first, _ = providers._post_json(url, {"Content-Type": "application/json"}, {"n": 1})
+                second, _ = providers._post_json(url, {"Content-Type": "application/json"}, {"n": 2})
+        finally:
+            providers.close_connections()
+            server.shutdown()
+            server.server_close()
+
+        self.assertEqual(first, {"call": 1})
+        self.assertEqual(second, {"call": 2})
 
     def test_openrouter_response_and_cost(self):
         def fake_post(url, headers, payload, **kwargs):
