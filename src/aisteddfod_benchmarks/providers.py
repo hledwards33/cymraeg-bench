@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import random
 import time
@@ -29,6 +30,16 @@ class ProviderError(RuntimeError):
         self.status = status
 
 
+def _retry_after_delay(value: str | None, default: float) -> float:
+    if not value:
+        return default
+    try:
+        parsed = float(value.strip())
+    except ValueError:
+        return default
+    return parsed if parsed >= 0 else default
+
+
 def _post_json(
     url: str,
     headers: dict[str, str],
@@ -56,8 +67,13 @@ def _post_json(
             if exc.code not in retryable or attempt == attempts - 1:
                 raise ProviderError(f"HTTP {exc.code}: {detail}", exc.code) from exc
             retry_after = exc.headers.get("Retry-After")
-            delay = float(retry_after) if retry_after and retry_after.isdigit() else 2**attempt
-        except (urllib.error.URLError, TimeoutError) as exc:
+            delay = _retry_after_delay(retry_after, float(2**attempt))
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            http.client.HTTPException,
+            ConnectionError,
+        ) as exc:
             if attempt == attempts - 1:
                 raise ProviderError(f"Gwall rhwydwaith: {exc}") from exc
             delay = 2**attempt
@@ -236,7 +252,15 @@ def _chat(
     raw, latency = _post_json(
         f"{model.resolved_base_url}/chat/completions", headers, payload
     )
-    choice = raw.get("choices", [{}])[0]
+    if raw.get("error"):
+        error_obj = raw["error"]
+        code = error_obj.get("code") if isinstance(error_obj, dict) else None
+        status = code if isinstance(code, int) else None
+        raise ProviderError(f"Gwall gan y darparwr: {error_obj}", status)
+    choices = raw.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ProviderError("Ymateb heb ddewisiadau gan y darparwr")
+    choice = choices[0]
     content = choice.get("message", {}).get("content", "")
     if isinstance(content, list):
         text = "".join(part.get("text", "") for part in content if isinstance(part, dict))

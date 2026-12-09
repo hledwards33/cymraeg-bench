@@ -1,7 +1,10 @@
+import http.client
 import io
 import json
 import os
 import unittest
+import urllib.error
+from email.message import Message
 from unittest.mock import patch
 
 from aisteddfod_benchmarks.config import ModelConfig
@@ -179,6 +182,69 @@ class ProviderTests(unittest.TestCase):
         with patch.dict(os.environ, {"KEY": "secret"}), patch.object(providers, "_post_json", return_value=fake):
             with self.assertRaises(providers.ProviderError):
                 providers.generate(model("openrouter"), "s", "u", max_tokens=8)
+
+    def test_post_json_retries_incomplete_read_and_connection_reset(self):
+        for exc in (http.client.IncompleteRead(b'{"choices":', 100), ConnectionResetError("reset")):
+            with self.subTest(exc=type(exc).__name__):
+                with (
+                    patch.object(
+                        providers.urllib.request,
+                        "urlopen",
+                        side_effect=[exc, io.BytesIO(b'{"ok": true}')],
+                    ) as urlopen,
+                    patch.object(providers.time, "sleep"),
+                ):
+                    response, _ = providers._post_json(
+                        "https://example.test/v1/chat/completions", {}, {}, attempts=2
+                    )
+                self.assertEqual(response, {"ok": True})
+                self.assertEqual(urlopen.call_count, 2)
+
+    def test_post_json_parses_float_retry_after_header(self):
+        headers = Message()
+        headers["Retry-After"] = "1.5"
+        err = urllib.error.HTTPError(
+            "https://example.test/v1/chat/completions",
+            429,
+            "Too Many Requests",
+            headers,
+            io.BytesIO(b"rate limited"),
+        )
+        with (
+            patch.object(
+                providers.urllib.request,
+                "urlopen",
+                side_effect=[err, io.BytesIO(b'{"ok": true}')],
+            ),
+            patch.object(providers.random, "random", return_value=0.0),
+            patch.object(providers.time, "sleep") as sleep,
+        ):
+            response, _ = providers._post_json(
+                "https://example.test/v1/chat/completions", {}, {}, attempts=2
+            )
+        self.assertEqual(response, {"ok": True})
+        sleep.assert_called_once_with(1.5)
+
+    def test_chat_raises_provider_error_on_empty_or_null_choices(self):
+        for payload in ({"choices": []}, {"choices": None}, {}):
+            with self.subTest(payload=payload):
+                with (
+                    patch.dict(os.environ, {"KEY": "secret"}),
+                    patch.object(providers, "_post_json", return_value=(payload, 5)),
+                ):
+                    with self.assertRaises(providers.ProviderError):
+                        providers.generate(model("openrouter"), "s", "u", max_tokens=8)
+
+    def test_chat_raises_provider_error_on_http_200_error_payload(self):
+        payload = {"error": {"code": 502, "message": "Provider returned error"}}
+        with (
+            patch.dict(os.environ, {"KEY": "secret"}),
+            patch.object(providers, "_post_json", return_value=(payload, 5)),
+        ):
+            with self.assertRaises(providers.ProviderError) as ctx:
+                providers.generate(model("openrouter"), "s", "u", max_tokens=8)
+        self.assertEqual(ctx.exception.status, 502)
+        self.assertNotIn("Ateb gwag", str(ctx.exception))
 
 
 if __name__ == "__main__":
